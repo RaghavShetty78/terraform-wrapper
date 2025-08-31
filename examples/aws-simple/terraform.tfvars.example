@@ -1,0 +1,26 @@
+# AWS Configuration
+aws_region = "us-west-2"
+
+# Project Configuration
+project_name = "terraform-wrapper-demo"
+environment  = "development"
+
+# Network Configuration
+vpc_cidr             = "10.0.0.0/16"
+public_subnet_cidr   = "10.0.1.0/24"
+private_subnet_cidr  = "10.0.2.0/24"
+allowed_ssh_cidr     = "YOUR_IP_ADDRESS/32"  # Replace with your IP address
+
+# EC2 Configuration
+ami_id         = "ami-0c7217cdde317cfec"  # Amazon Linux 2023 in us-west-2
+instance_type  = "t3.micro"
+key_pair_name  = "your-key-pair-name"     # Replace with your AWS key pair name
+root_volume_size = 20
+
+# RDS Configuration
+db_instance_class        = "db.t3.micro"
+db_allocated_storage     = 20
+db_max_allocated_storage = 100
+db_name                  = "appdb"
+db_username              = "admin"
+db_password              = "ChangeMe123!"  # Change this to a secure password

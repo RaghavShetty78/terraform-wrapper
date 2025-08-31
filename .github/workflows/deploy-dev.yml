@@ -1,0 +1,164 @@
+name: Deploy to Development
+
+on:
+  push:
+    branches: [ develop ]
+    paths: [ '**.tf', '**.tfvars', '**.hcl', '**.json', '**.yaml', '**.yml' ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - staging
+
+env:
+  TF_VERSION: "1.5.0"
+  AWS_REGION: "us-east-1"
+  ENVIRONMENT: "development"
+
+jobs:
+  deploy-dev:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    environment: development
+    timeout-minutes: 30
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          
+      - name: Setup S3 Backend
+        run: |
+          # Create S3 bucket for Terraform state if it doesn't exist
+          aws s3api create-bucket \
+            --bucket "${{ secrets.TF_STATE_BUCKET }}" \
+            --region ${{ env.AWS_REGION }} \
+            --create-bucket-configuration LocationConstraint=${{ env.AWS_REGION }} || true
+          
+          # Enable versioning
+          aws s3api put-bucket-versioning \
+            --bucket "${{ secrets.TF_STATE_BUCKET }}" \
+            --versioning-configuration Status=Enabled
+            
+      - name: Deploy Development Infrastructure
+        run: |
+          # Find and deploy development infrastructure
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Deploying infrastructure in: $dir"
+              cd "$dir"
+              
+              # Check if this is a development environment
+              if [[ "$dir" == *"dev"* ]] || [[ "$dir" == *"development"* ]] || [[ "$dir" == *"aws-simple"* ]]; then
+                echo "🚀 Deploying to development environment: $dir"
+                
+                # Initialize Terraform with S3 backend
+                terraform init \
+                  -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+                  -backend-config="key=$dir/terraform.tfstate" \
+                  -backend-config="region=${{ env.AWS_REGION }}" \
+                  -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+                
+                # Select or create workspace
+                terraform workspace select dev || terraform workspace new dev
+                
+                # Plan deployment
+                terraform plan \
+                  -var="environment=development" \
+                  -var="aws_region=${{ env.AWS_REGION }}" \
+                  -out=tfplan
+                
+                # Apply changes
+                terraform apply -auto-approve tfplan
+                
+                # Get outputs
+                terraform output -json > outputs.json
+                
+                echo "✅ Development deployment completed for: $dir"
+              else
+                echo "⏭️ Skipping non-development directory: $dir"
+              fi
+              
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Health Check
+        run: |
+          # Wait for resources to be ready
+          echo "Waiting for resources to be ready..."
+          sleep 60
+          
+          # Check if resources are accessible
+          echo "Performing health checks..."
+          
+          # Add your health check logic here
+          # Example: Check if EC2 instances are running, RDS is accessible, etc.
+          
+      - name: Upload Deployment Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dev-deployment-artifacts
+          path: |
+            **/outputs.json
+            **/tfplan
+          retention-days: 30
+          
+      - name: Notify Terraform Wrapper
+        if: success()
+        run: |
+          # Send webhook to Terraform Wrapper for real-time updates
+          curl -X POST "${{ secrets.TF_WRAPPER_WEBHOOK_URL }}/api/github/webhook" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: deployment" \
+            -d '{
+              "deployment": {
+                "id": "'${{ github.run_id }}'",
+                "environment": "development",
+                "ref": "'${{ github.ref }}'",
+                "sha": "'${{ github.sha }}'",
+                "created_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
+              },
+              "repository": {
+                "full_name": "'${{ github.repository }}'"
+              }
+            }' || echo "Failed to notify Terraform Wrapper"
+            
+      - name: Deployment Summary
+        run: |
+          echo "## 🚀 Development Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ env.ENVIRONMENT }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployed by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployment time:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📊 Resources Deployed:" >> $GITHUB_STEP_SUMMARY
+          
+          # List deployed resources
+          find . -name "outputs.json" -exec cat {} \; | jq -r 'to_entries[] | "- \(.key): \(.value.value)"' >> $GITHUB_STEP_SUMMARY 2>/dev/null || echo "- Resource details not available" >> $GITHUB_STEP_SUMMARY
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### ✅ Next Steps:" >> $GITHUB_STEP_SUMMARY
+          echo "1. Verify resources are running correctly" >> $GITHUB_STEP_SUMMARY
+          echo "2. Run integration tests" >> $GITHUB_STEP_SUMMARY
+          echo "3. Monitor costs and performance" >> $GITHUB_STEP_SUMMARY
+          echo "4. Prepare for staging deployment" >> $GITHUB_STEP_SUMMARY

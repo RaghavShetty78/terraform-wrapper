@@ -1,0 +1,55 @@
+# AWS Configuration
+aws_region = "us-west-2"
+
+# Project Configuration
+project_name = "terraform-wrapper-demo"
+environment  = "development"  # Options: development, staging, production
+app_version = "1.0.0"
+
+# Network Configuration
+vpc_cidr = "10.0.0.0/16"
+
+# Subnet CIDRs (adjust based on your needs)
+public_subnet_cidrs   = ["10.0.1.0/24", "10.0.2.0/24"]
+private_subnet_cidrs  = ["10.0.3.0/24", "10.0.4.0/24"]
+database_subnet_cidrs = ["10.0.5.0/24", "10.0.6.0/24"]
+
+# Security Configuration
+allowed_ssh_cidrs = ["YOUR_IP_ADDRESS/32"]  # Replace with your IP address
+
+# EC2 Configuration
+ami_id         = "ami-0c7217cdde317cfec"  # Amazon Linux 2023 in us-west-2
+instance_type  = "t3.micro"               # Will be overridden by environment
+key_pair_name  = "your-key-pair-name"     # Replace with your AWS key pair name
+root_volume_size = 20
+
+# Auto Scaling Configuration
+desired_capacity = 1  # Will be overridden by environment
+max_size         = 2  # Will be overridden by environment
+min_size         = 1  # Will be overridden by environment
+
+# RDS Configuration
+db_instance_class        = "db.t3.micro"  # Will be overridden by environment
+db_allocated_storage     = 20             # Will be overridden by environment
+db_max_allocated_storage = 100
+db_name                  = "appdb"
+db_username              = "admin"
+db_password              = "ChangeMe123!"  # Change this to a secure password
+
+# Environment-Specific Overrides
+# These will automatically adjust based on the environment variable above
+# 
+# Development:
+#   - 1-2 instances, t3.micro, 20GB storage
+#   - Basic monitoring, 7-day backups
+#   - No deletion protection
+#
+# Staging:
+#   - 2-4 instances, t3.micro, 30GB storage
+#   - Basic monitoring, 7-day backups
+#   - No deletion protection
+#
+# Production:
+#   - 3-6 instances, t3.small, 50GB storage
+#   - Full monitoring with CloudWatch alarms, 30-day backups
+#   - Deletion protection enabled

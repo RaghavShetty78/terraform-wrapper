@@ -1,0 +1,466 @@
+name: Scheduled Operations - Security, Cost & Health Checks
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      operation_type:
+        description: 'Type of operation to run'
+        required: true
+        type: choice
+        options:
+          - security-scan
+          - cost-analysis
+          - health-check
+          - all
+      environment:
+        description: 'Environment to check'
+        required: true
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+          - all
+
+env:
+  TF_VERSION: "1.5.0"
+  TFSEC_VERSION: "1.28.4"
+  TRIVY_VERSION: "0.45.0"
+  INFRACOST_VERSION: "0.10.30"
+  AWS_REGION: "us-east-1"
+
+jobs:
+  scheduled-security-scan:
+    name: Scheduled Security Scan
+    runs-on: ubuntu-latest
+    if: github.event.inputs.operation_type == 'security-scan' || github.event.inputs.operation_type == 'all' || github.event_name == 'schedule'
+    timeout-minutes: 20
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          
+      - name: Install Security Tools
+        run: |
+          # Install tfsec
+          curl -L -o tfsec "https://github.com/aquasecurity/tfsec/releases/download/v${TFSEC_VERSION}/tfsec-linux-amd64"
+          chmod +x tfsec
+          sudo mv tfsec /usr/local/bin/
+          
+          # Install Trivy
+          curl -L -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          tar -xzf trivy.tar.gz
+          sudo mv trivy /usr/local/bin/
+          
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          
+      - name: Run Security Scans
+        run: |
+          echo "🔒 Running scheduled security scans..."
+          
+          # Run tfsec
+          echo "Running tfsec security scan..."
+          tfsec . --format json --out tfsec-results.json || true
+          
+          # Run Trivy
+          echo "Running Trivy vulnerability scan..."
+          trivy config . --format json --output trivy-results.json || true
+          
+          # Generate security report
+          echo "## 🔒 Security Scan Report - $(date)" > security-report.md
+          echo "" >> security-report.md
+          
+          if [ -f tfsec-results.json ]; then
+            tfsec_issues=$(cat tfsec-results.json | jq -r '.results | length // 0')
+            echo "### TFSEC Results" >> security-report.md
+            echo "- **Total Issues:** $tfsec_issues" >> security-report.md
+            
+            if [ $tfsec_issues -gt 0 ]; then
+              echo "- **Issues by Severity:**" >> security-report.md
+              cat tfsec-results.json | jq -r '.results | group_by(.severity) | .[] | "- \(.[0].severity): \(length)"' >> security-report.md
+            fi
+          fi
+          
+          if [ -f trivy-results.json ]; then
+            trivy_issues=$(cat trivy-results.json | jq -r '.Results | length // 0')
+            echo "" >> security-report.md
+            echo "### Trivy Results" >> security-report.md
+            echo "- **Total Vulnerabilities:** $trivy_issues" >> security-report.md
+          fi
+          
+          # Calculate overall security score
+          total_issues=$((tfsec_issues + trivy_issues))
+          if [ $total_issues -eq 0 ]; then
+            score=100
+            status="🟢 Excellent"
+          elif [ $total_issues -le 5 ]; then
+            score=80
+            status="🟡 Good"
+          elif [ $total_issues -le 10 ]; then
+            score=60
+            status="🟠 Fair"
+          else
+            score=40
+            status="🔴 Poor"
+          fi
+          
+          echo "" >> security-report.md
+          echo "### Overall Security Score" >> security-report.md
+          echo "- **Score:** $score/100" >> security-report.md
+          echo "- **Status:** $status" >> security-report.md
+          echo "- **Total Issues:** $total_issues" >> security-report.md
+          
+      - name: Upload Security Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scheduled-security-results
+          path: |
+            tfsec-results.json
+            trivy-results.json
+            security-report.md
+          retention-days: 90
+          
+      - name: Create Security Issue
+        if: contains(github.event.inputs.operation_type, 'security-scan') || github.event_name == 'schedule'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            // Read security report
+            let report = '';
+            try {
+              report = fs.readFileSync('security-report.md', 'utf8');
+            } catch (e) {
+              report = 'Security scan completed but report not available.';
+            }
+            
+            // Check if we need to create an issue
+            let shouldCreateIssue = false;
+            let issueTitle = '';
+            
+            try {
+              if (fs.existsSync('tfsec-results.json')) {
+                const tfsecResults = JSON.parse(fs.readFileSync('tfsec-results.json', 'utf8'));
+                if (tfsecResults.results && tfsecResults.results.length > 0) {
+                  const highIssues = tfsecResults.results.filter(r => r.severity === 'HIGH').length;
+                  if (highIssues > 0) {
+                    shouldCreateIssue = true;
+                    issueTitle = `🚨 High Security Issues Found - ${highIssues} critical problems`;
+                  }
+                }
+              }
+            } catch (e) {
+              console.log('Error parsing tfsec results');
+            }
+            
+            if (shouldCreateIssue) {
+              const issueBody = `## 🔒 Scheduled Security Scan Results\n\n${report}\n\n---\n\n**This issue was automatically created due to high-severity security findings.**\n\nPlease review and address these issues promptly.`;
+              
+              github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: issueTitle,
+                body: issueBody,
+                labels: ['security', 'automated', 'high-priority']
+              });
+            }
+            
+  scheduled-cost-analysis:
+    name: Scheduled Cost Analysis
+    runs-on: ubuntu-latest
+    if: github.event.inputs.operation_type == 'cost-analysis' || github.event.inputs.operation_type == 'all' || github.event_name == 'schedule'
+    timeout-minutes: 20
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          
+      - name: Install Infracost
+        run: |
+          curl -L -o infracost.tar.gz "https://github.com/infracost/infracost/releases/download/v${INFRACOST_VERSION}/infracost-linux-amd64.tar.gz"
+          tar -xzf infracost.tar.gz
+          sudo mv infracost-linux-amd64/infracost /usr/local/bin/
+          
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          
+      - name: Run Cost Analysis
+        run: |
+          echo "💰 Running scheduled cost analysis..."
+          
+          # Generate cost breakdown for all Terraform directories
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Analyzing costs for: $dir"
+              cd "$dir"
+              
+              # Generate cost breakdown
+              infracost breakdown --path . --format json --out-file infracost-breakdown.json || true
+              
+              # Generate cost report
+              if [ -f infracost-breakdown.json ]; then
+                echo "## 💰 Cost Analysis Report - $dir" > cost-report-$dir.md
+                echo "" >> cost-report-$dir.md
+                
+                # Extract cost information
+                monthly_cost=$(cat infracost-breakdown.json | jq -r '.totalMonthlyCost // 0')
+                cost_change=$(cat infracost-breakdown.json | jq -r '.diff.totalMonthlyCost // 0')
+                
+                echo "### Cost Summary" >> cost-report-$dir.md
+                echo "- **Monthly Cost:** \$$monthly_cost" >> cost-report-$dir.md
+                echo "- **Cost Change:** \$$cost_change" >> cost-report-$dir.md
+                
+                # Determine cost impact level
+                if (( $(echo "$cost_change > 100" | bc -l) )); then
+                  impact="🔴 HIGH"
+                elif (( $(echo "$cost_change > 50" | bc -l) )); then
+                  impact="🟡 MEDIUM"
+                else
+                  impact="🟢 LOW"
+                fi
+                
+                echo "- **Impact Level:** $impact" >> cost-report-$dir.md
+                
+                # Add cost breakdown
+                echo "" >> cost-report-$dir.md
+                echo "### Cost Breakdown" >> cost-report-$dir.md
+                infracost breakdown --path . --format table >> cost-report-$dir.md 2>/dev/null || echo "Cost breakdown not available" >> cost-report-$dir.md
+              fi
+              
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Upload Cost Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scheduled-cost-results
+          path: |
+            **/infracost-breakdown.json
+            **/cost-report-*.md
+          retention-days: 90
+          
+      - name: Create Cost Alert Issue
+        if: contains(github.event.inputs.operation_type, 'cost-analysis') || github.event_name == 'schedule'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            // Check for high cost impact
+            let highCostImpact = false;
+            let totalMonthlyCost = 0;
+            let costChange = 0;
+            
+            try {
+              const files = fs.readdirSync('.');
+              for (const file of files) {
+                if (file.startsWith('cost-report-') && file.endsWith('.md')) {
+                  const content = fs.readFileSync(file, 'utf8');
+                  const costMatch = content.match(/\*\*Monthly Cost:\*\* \$([\d.]+)/);
+                  const changeMatch = content.match(/\*\*Cost Change:\*\* \$([-\d.]+)/);
+                  
+                  if (costMatch) {
+                    totalMonthlyCost += parseFloat(costMatch[1]);
+                  }
+                  if (changeMatch) {
+                    costChange += parseFloat(changeMatch[1]);
+                  }
+                  
+                  if (content.includes('🔴 HIGH')) {
+                    highCostImpact = true;
+                  }
+                }
+              }
+            } catch (e) {
+              console.log('Error reading cost reports');
+            }
+            
+            if (highCostImpact || costChange > 100) {
+              const issueTitle = `💰 High Cost Impact Detected - $${costChange.toFixed(2)} monthly increase`;
+              const issueBody = `## 💰 Scheduled Cost Analysis Alert\n\n**High cost impact detected in recent changes.**\n\n- **Total Monthly Cost:** $${totalMonthlyCost.toFixed(2)}\n- **Cost Change:** $${costChange.toFixed(2)}\n\nPlease review the cost analysis results and consider optimization strategies.\n\n---\n\nThis issue was automatically created due to high cost impact.`;
+              
+              github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: issueTitle,
+                body: issueBody,
+                labels: ['cost', 'automated', 'medium-priority']
+              });
+            }
+            
+  scheduled-health-check:
+    name: Scheduled Health Check
+    runs-on: ubuntu-latest
+    if: github.event.inputs.operation_type == 'health-check' || github.event.inputs.operation_type == 'all' || github.event_name == 'schedule'
+    timeout-minutes: 15
+    
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          
+      - name: Run Infrastructure Health Checks
+        run: |
+          echo "🏥 Running scheduled infrastructure health checks..."
+          
+          # Generate health report
+          echo "## 🏥 Infrastructure Health Report - $(date)" > health-report.md
+          echo "" >> health-report.md
+          
+          # Check EC2 instances
+          echo "### EC2 Instances" >> health-report.md
+          ec2_status=$(aws ec2 describe-instances \
+            --filters "Name=instance-state-name,Values=running,stopped,stopping,starting" \
+            --query 'Reservations[*].Instances[*].[InstanceId,State.Name,InstanceType,PublicIpAddress]' \
+            --output table 2>/dev/null || echo "Failed to get EC2 status")
+          
+          echo '```' >> health-report.md
+          echo "$ec2_status" >> health-report.md
+          echo '```' >> health-report.md
+          
+          # Check RDS instances
+          echo "" >> health-report.md
+          echo "### RDS Instances" >> health-report.md
+          rds_status=$(aws rds describe-db-instances \
+            --query 'DBInstances[*].[DBInstanceIdentifier,DBInstanceStatus,DBInstanceClass,Endpoint.Address]' \
+            --output table 2>/dev/null || echo "Failed to get RDS status")
+          
+          echo '```' >> health-report.md
+          echo "$rds_status" >> health-report.md
+          echo '```' >> health-report.md
+          
+          # Check load balancers
+          echo "" >> health-report.md
+          echo "### Load Balancers" >> health-report.md
+          lb_status=$(aws elbv2 describe-load-balancers \
+            --query 'LoadBalancers[*].[LoadBalancerName,State.Code,Type]' \
+            --output table 2>/dev/null || echo "Failed to get load balancer status")
+          
+          echo '```' >> health-report.md
+          echo "$lb_status" >> health-report.md
+          echo '```' >> health-report.md
+          
+          # Check S3 buckets
+          echo "" >> health-report.md
+          echo "### S3 Buckets" >> health-report.md
+          s3_status=$(aws s3 ls --output table 2>/dev/null || echo "Failed to get S3 status")
+          
+          echo '```' >> health-report.md
+          echo "$s3_status" >> health-report.md
+          echo '```' >> health-report.md
+          
+      - name: Upload Health Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scheduled-health-results
+          path: health-report.md
+          retention-days: 90
+          
+      - name: Create Health Alert Issue
+        if: contains(github.event.inputs.operation_type, 'health-check') || github.event_name == 'schedule'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            // Check for health issues
+            let healthIssues = false;
+            let issueTitle = '';
+            let issueBody = '';
+            
+            try {
+              const content = fs.readFileSync('health-report.md', 'utf8');
+              
+              // Check for common health issues
+              if (content.includes('Failed to get') || content.includes('error') || content.includes('stopped')) {
+                healthIssues = true;
+                issueTitle = '🏥 Infrastructure Health Issues Detected';
+                issueBody = `## 🏥 Scheduled Health Check Alert\n\n**Infrastructure health issues detected during scheduled health check.**\n\nPlease review the health report and address any issues.\n\n---\n\nThis issue was automatically created due to detected health problems.`;
+              }
+            } catch (e) {
+              console.log('Error reading health report');
+            }
+            
+            if (healthIssues) {
+              github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: issueTitle,
+                body: issueBody,
+                labels: ['health', 'automated', 'medium-priority']
+              });
+            }
+            
+  notify-terraform-wrapper:
+    name: Notify Terraform Wrapper
+    runs-on: ubuntu-latest
+    needs: [scheduled-security-scan, scheduled-cost-analysis, scheduled-health-check]
+    if: always()
+    timeout-minutes: 5
+    
+    steps:
+      - name: Send Webhook Notification
+        run: |
+          echo "📡 Sending scheduled operation results to Terraform Wrapper..."
+          
+          # Send webhook to Terraform Wrapper
+          curl -X POST "${{ secrets.TF_WRAPPER_WEBHOOK_URL }}/api/github/webhook" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: scheduled_operations" \
+            -d '{
+              "scheduled_operations": {
+                "id": "'${{ github.run_id }}'",
+                "type": "daily",
+                "security_scan": "'${{ needs.scheduled-security-scan.result }}'",
+                "cost_analysis": "'${{ needs.scheduled-cost-analysis.result }}'",
+                "health_check": "'${{ needs.scheduled-health-check.result }}'",
+                "created_at": "'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
+              },
+              "repository": {
+                "full_name": "'${{ github.repository }}'"
+              }
+            }' || echo "Failed to notify Terraform Wrapper"
+            
+      - name: Summary
+        run: |
+          echo "## 📅 Scheduled Operations Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Security Scan:** ${{ needs.scheduled-security-scan.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Cost Analysis:** ${{ needs.scheduled-cost-analysis.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Health Check:** ${{ needs.scheduled-health-check.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Completed at:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📊 Results:" >> $GITHUB_STEP_SUMMARY
+          echo "- Check artifacts for detailed reports" >> $GITHUB_STEP_SUMMARY
+          echo "- Review any created issues for action items" >> $GITHUB_STEP_SUMMARY
+          echo "- Monitor infrastructure health and costs" >> $GITHUB_STEP_SUMMARY

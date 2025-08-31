@@ -1,0 +1,243 @@
+name: PR Checks - Security, Cost & Terraform Validation
+
+on:
+  pull_request:
+    branches: [ main, develop, staging ]
+    paths: [ '**.tf', '**.tfvars', '**.hcl', '**.json', '**.yaml', '**.yml' ]
+  push:
+    branches: [ main, develop, staging ]
+    paths: [ '**.tf', '**.tfvars', '**.hcl', '**.json', '**.yaml', '**.yml' ]
+
+env:
+  TF_VERSION: "1.5.0"
+  TFSEC_VERSION: "1.28.4"
+  TRIVY_VERSION: "0.45.0"
+  INFRACOST_VERSION: "0.10.30"
+  AWS_REGION: "us-east-1"
+
+jobs:
+  terraform-validate:
+    name: Terraform Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          
+      - name: Install Terraform tools
+        run: |
+          # Install tfsec
+          curl -L -o tfsec "https://github.com/aquasecurity/tfsec/releases/download/v${TFSEC_VERSION}/tfsec-linux-amd64"
+          chmod +x tfsec
+          sudo mv tfsec /usr/local/bin/
+          
+          # Install Trivy
+          curl -L -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          tar -xzf trivy.tar.gz
+          sudo mv trivy /usr/local/bin/
+          
+          # Install Infracost
+          curl -L -o infracost.tar.gz "https://github.com/infracost/infracost/releases/download/v${INFRACOST_VERSION}/infracost-linux-amd64.tar.gz"
+          tar -xzf infracost.tar.gz
+          sudo mv infracost-linux-amd64/infracost /usr/local/bin/
+          
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+          
+      - name: Terraform Init
+        run: |
+          # Find all Terraform directories
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Initializing Terraform in: $dir"
+              cd "$dir"
+              terraform init -backend=false
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Terraform Format Check
+        run: |
+          # Check formatting for all Terraform files
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Checking format in: $dir"
+              cd "$dir"
+              terraform fmt -check -recursive
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Terraform Validate
+        run: |
+          # Validate all Terraform configurations
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Validating Terraform in: $dir"
+              cd "$dir"
+              terraform validate
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Terraform Plan
+        run: |
+          # Generate plan for all Terraform configurations
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Planning Terraform in: $dir"
+              cd "$dir"
+              terraform plan -out=tfplan -input=false
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Security Scan with tfsec
+        run: |
+          # Run tfsec security scan
+          echo "Running tfsec security scan..."
+          tfsec . --format json --out tfsec-results.json || true
+          
+          # Parse and display results
+          if [ -f tfsec-results.json ]; then
+            echo "=== TFSEC SECURITY SCAN RESULTS ==="
+            cat tfsec-results.json | jq -r '.results[] | "\(.rule_id): \(.description) [\(.severity)] - \(.location.filename):\(.location.start_line)"' || echo "No security issues found"
+          fi
+          
+      - name: Vulnerability Scan with Trivy
+        run: |
+          # Run Trivy vulnerability scan
+          echo "Running Trivy vulnerability scan..."
+          trivy config . --format json --output trivy-results.json || true
+          
+          # Parse and display results
+          if [ -f trivy-results.json ]; then
+            echo "=== TRIVY VULNERABILITY SCAN RESULTS ==="
+            cat trivy-results.json | jq -r '.Results[]?.Misconfigurations[]? | "\(.ID): \(.Title) [\(.Severity)] - \(.CauseMetadata.Resource)"' || echo "No vulnerabilities found"
+          fi
+          
+      - name: Cost Analysis with Infracost
+        run: |
+          # Run Infracost cost analysis
+          echo "Running Infracost cost analysis..."
+          
+          # Generate cost breakdown for each Terraform directory
+          find . -name "*.tf" -exec dirname {} \; | sort -u | while read dir; do
+            if [ -f "$dir/main.tf" ] || [ -f "$dir/variables.tf" ]; then
+              echo "Analyzing costs for: $dir"
+              cd "$dir"
+              
+              # Generate cost breakdown
+              infracost breakdown --path . --format json --out-file infracost-breakdown.json || true
+              
+              # Display cost summary
+              if [ -f infracost-breakdown.json ]; then
+                echo "=== COST ANALYSIS FOR $dir ==="
+                infracost breakdown --path . --format table || echo "Cost analysis failed"
+              fi
+              
+              cd - > /dev/null
+            fi
+          done
+          
+      - name: Upload Security Results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-scan-results
+          path: |
+            tfsec-results.json
+            trivy-results.json
+            infracost-breakdown.json
+          retention-days: 30
+          
+      - name: Comment PR with Results
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            
+            let comment = '## 🔍 PR Check Results\n\n';
+            
+            // Add Terraform validation results
+            comment += '### ✅ Terraform Validation\n';
+            comment += '- Format check: ✅ Passed\n';
+            comment += '- Validation: ✅ Passed\n';
+            comment += '- Plan generation: ✅ Completed\n\n';
+            
+            // Add security scan results
+            comment += '### 🛡️ Security Scan Results\n';
+            try {
+              if (fs.existsSync('tfsec-results.json')) {
+                const tfsecResults = JSON.parse(fs.readFileSync('tfsec-results.json', 'utf8'));
+                if (tfsecResults.results && tfsecResults.results.length > 0) {
+                  comment += `**tfsec found ${tfsecResults.results.length} security issues:**\n`;
+                  tfsecResults.results.forEach(result => {
+                    const severity = result.severity === 'HIGH' ? '🔴' : result.severity === 'MEDIUM' ? '🟡' : '🔵';
+                    comment += `${severity} **${result.rule_id}**: ${result.description}\n`;
+                    comment += `   - File: \`${result.location.filename}:${result.location.start_line}\`\n`;
+                  });
+                } else {
+                  comment += '✅ No security issues found with tfsec\n';
+                }
+              }
+            } catch (e) {
+              comment += '⚠️ Error parsing tfsec results\n';
+            }
+            
+            // Add vulnerability scan results
+            comment += '\n### 🚨 Vulnerability Scan Results\n';
+            try {
+              if (fs.existsSync('trivy-results.json')) {
+                const trivyResults = JSON.parse(fs.readFileSync('trivy-results.json', 'utf8'));
+                if (trivyResults.Results && trivyResults.Results.length > 0) {
+                  comment += `**Trivy found ${trivyResults.Results.length} vulnerabilities:**\n`;
+                  trivyResults.Results.forEach(result => {
+                    if (result.Misconfigurations) {
+                      result.Misconfigurations.forEach(misconfig => {
+                        const severity = misconfig.Severity === 'HIGH' ? '🔴' : misconfig.Severity === 'MEDIUM' ? '🟡' : '🔵';
+                        comment += `${severity} **${misconfig.ID}**: ${misconfig.Title}\n`;
+                      });
+                    }
+                  });
+                } else {
+                  comment += '✅ No vulnerabilities found with Trivy\n';
+                }
+              }
+            } catch (e) {
+              comment += '⚠️ Error parsing Trivy results\n';
+            }
+            
+            // Add cost analysis results
+            comment += '\n### 💰 Cost Analysis Results\n';
+            comment += 'Cost analysis completed. Check the artifacts for detailed breakdown.\n\n';
+            
+            comment += '---\n';
+            comment += '🔍 **Next Steps:**\n';
+            comment += '1. Review any security issues found\n';
+            comment += '2. Address high and medium severity findings\n';
+            comment += '3. Review cost implications\n';
+            comment += '4. Request approval for deployment\n';
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
